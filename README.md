@@ -108,6 +108,26 @@ from their own CarSim export. The parameter override scheme used to match
 the analytical plant component-by-component is documented inline at the top
 of `carsim_fmu.py`.
 
+### Friction probing study (v6.0, CarSim 2019.1)
+
+`src/risk_aware_active_suspension/review/` holds the v6.0 study: the active
+suspension shifts wheel load diagonally while the axles carry equal and
+opposite torques, the unloaded wheels approach their friction limit and their
+slip gives the road friction; the estimate then sets the curve speed.
+
+- `build_probe_fmu.py`   derives FMUs with wheel-torque inputs from the project FMU (one per initial speed)
+- `probe_compare.py`     sensing chain, calibration, estimator; comparison with torque-only excitation
+- `probe_curve.py`       driver, speed planner and periodic probing on straight-then-curve roads
+- `paper_experiments.py` the experiment groups (comfort, probing period, accuracy, baselines, curve suspension)
+- `paper_report.py`      tables and figures of those groups
+- `vsv_export.py`, `probe_curve_video.py`  3D animation export from VS Visualizer and the demonstration video
+
+`plants/carsim_fmu.py` now steps the FMU at its own exchange interval
+(0.25 ms). Called with a longer step the CarSim FMU advances less than
+requested (0.75 ms per 1 ms call, 2.5 ms per 5 ms call), so closed-loop
+CarSim results produced before v6.0 with `session.do_step` ran on a
+slowed-down plant and need to be rerun.
+
 ---
 
 ## 5. Repository layout
@@ -123,6 +143,7 @@ src/risk_aware_active_suspension/
     metrics/                   # signal RMS / RMSE, tire utilisation ρ
     observers/                 # super-twisting normal-load observer (STO)
     plants/                    # quarter, half, full car (analytical) + CarSim FMU
+    review/                    # revision audit checks and the v6.0 friction probing study
     scenarios/                 # all paper experiments — runnable as modules
     solvers/                   # OSQP harness with warm start + KKT-factor reuse
     utils/                     # config loader, logger, plotting helpers

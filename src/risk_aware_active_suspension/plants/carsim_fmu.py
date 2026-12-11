@@ -270,6 +270,7 @@ class CarSimFmuSession:
         self._unzipdir: str | None = None
         self._fmu = None
         self._vr_by_name: dict[str, int] = {}
+        self._native_step = 0.00025
 
     def __enter__(self) -> "CarSimFmuSession":
         try:
@@ -279,6 +280,7 @@ class CarSimFmuSession:
 
         self._unzipdir = extract(str(self.plant.fmu_path), unzipdir=tempfile.mkdtemp(prefix="carsim_fmu_"))
         model_description = read_model_description(str(self.plant.fmu_path))
+        self._native_step = _native_step(self._unzipdir)
         self._vr_by_name = {
             variable.name: int(variable.valueReference)
             for variable in model_description.modelVariables
@@ -326,20 +328,42 @@ class CarSimFmuSession:
         return {name: float(value) for name, value in zip(name_tuple, values)}
 
     def do_step(self, current_time: float, step_size: float) -> None:
+        """Advance the plant by ``step_size``.
+
+        The CarSim FMU only advances by the requested amount when it is called at its own
+        exchange interval (EXT_MODEL_STEP in the simfile, 0.25 ms here). Called with a longer
+        step it advances less than requested: measured 0.75 ms per 1 ms call and 2.5 ms per
+        5 ms call, i.e. the vehicle runs in slow motion relative to the controller clock.
+        The step is therefore split into calls of the native interval; inputs are held.
+        """
         if self._fmu is None:
             raise RuntimeError("FMU session is not open.")
-        ok = self._fmu.doStep(
-            currentCommunicationPoint=float(current_time),
-            communicationStepSize=float(step_size),
-        )
-        if ok is False:
-            raise RuntimeError(f"FMU doStep failed at t={current_time}.")
+        n_sub = max(1, int(round(float(step_size) / self._native_step)))
+        h = float(step_size) / n_sub
+        for i in range(n_sub):
+            ok = self._fmu.doStep(
+                currentCommunicationPoint=float(current_time) + i * h,
+                communicationStepSize=h,
+            )
+            if ok is False:
+                raise RuntimeError(f"FMU doStep failed at t={current_time}.")
 
     def _value_reference(self, name: str) -> int:
         try:
             return self._vr_by_name[name]
         except KeyError as exc:
             raise KeyError(f"FMU variable {name!r} is not available.") from exc
+
+
+def _native_step(unzipdir: str) -> float:
+    """Exchange interval of the CarSim solver inside the FMU (EXT_MODEL_STEP of resources/simfile.sim)."""
+    try:
+        for line in (Path(unzipdir) / "resources" / "simfile.sim").read_text(encoding="latin-1").splitlines():
+            if line.upper().startswith("EXT_MODEL_STEP"):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.00025
 
 
 def _validate_time(t: ArrayLike) -> np.ndarray:

@@ -92,7 +92,10 @@ def discretize_full_car(vehicle: VehicleParams, sample_time: float) -> DiscreteP
 def _body_acc_input_matrix(vehicle: VehicleParams) -> np.ndarray:
     """Continuous input matrix for known body acceleration ``[a_x, a_y]``."""
     g = np.zeros((14, 2), dtype=float)
-    g[3, 1] = -vehicle.m * vehicle.h_g / vehicle.I_x
+    # Must match FullCar.derivative: +a_y (left turn) rolls phi > 0 and loads
+    # the right wheels. The sign was -m*h_g/I_x before the revision audit
+    # (check C22), i.e. the MPC predicted lateral transfer the wrong way.
+    g[3, 1] = vehicle.m * vehicle.h_g / vehicle.I_x
     g[5, 0] = vehicle.m * vehicle.h_g / vehicle.I_y
     return g
 
