@@ -64,6 +64,8 @@ F_FIT = 8.0                          # Hz, forward-backward smoothing of the cyc
 CYCLE_GUESS = 4.0                    # s, time reserved for one probe cycle before braking must start
 KP_V, KI_V = 2500.0, 150.0           # N per m/s, N per m/s per s
 LK_Y, LK_PSI, T_PREVIEW = 10.0, 10.0, 0.25     # deg handwheel per m / per deg; s
+LK_I_MAX = 25.0                      # deg handwheel, largest contribution of the integral term of the lane keeping
+HEADING_REF = (-254.5, 0.466)        # deg per unit curvature: heading of the car against the lane in a steady curve, h0 + h1 v^2 (five speeds on dry asphalt)
 STEER_FF = (2667.0, 2.20)           # handwheel deg per unit curvature: c0 + c1 v^2 (steps at 45 and 80 km/h, see steering_gain)
 ETA_MOTOR = 0.90                     # one-way efficiency of the wheel drives (energy accounting only)
 OUT = pc.OUT_ALL + tuple(f"Fy_{w}" for w in W) + ("Az_SM", "Beta", "AVx", "AVy")
@@ -125,6 +127,13 @@ def mu_at(zones: list, s: float) -> float:
     return mu
 
 
+def mu_wheels(zones: list, s: float) -> np.ndarray:
+    """Friction under the four wheels with the front axle at station ``s``. A zone's value is one number, or a
+    (left, right) pair for a road whose two wheel tracks differ (split friction)."""
+    front, rear = (np.broadcast_to(np.asarray(mu_at(zones, x), dtype=float), (2,)) for x in (s, s - WHEELBASE))
+    return np.concatenate([front, rear])
+
+
 def curve_speed(mu: float, v_set: float = V_SET) -> float:
     return min(v_set, float(np.sqrt(ETA_Y * mu * G * R_CURVE)))
 
@@ -137,14 +146,21 @@ class Pilot(pc._Base):
     """Driver, speed planner and friction prober in one controller."""
 
     CODE = {"idle": 0, "torque": 1, "baseline": 2, "ramp": 3, "retreat": 4, "dwell": 5, "release": 6}
+    cycle_guess = CYCLE_GUESS
 
     def __init__(self, track: Track, cal, noise, seed, policy: str = "probe", period: float = 6.0, mass: float = 1600.0,
                  levels=LEVELS, amp_max=4000.0, rate=5000.0, retreat=10000.0, e_stop=2.0, excess_min=0.004, slip_stop=0.06,
                  fz_floor=800.0, slip_guard=0.035, v_set: float = V_SET, belief0: float | None = None, double: bool = True,
                  torque_rate: float = TORQUE_RATE, settle: float = 0.3, baseline: float = 0.35, dwell: float = 0.2,
                  curve_ctrl: str = "passive", curve_mu: str | float = "true", warp_max: float = 3000.0, warp_gain: float = 30000.0,
-                 hook_gain: float = 2000.0):
+                 hook_gain: float = 2000.0, lk_i: float = 0.0, heading_ref: tuple | None = None, lk_y: float = LK_Y):
         super().__init__("opposing", cal, noise, seed)
+        # lane keeping. heading_ref: the heading error is taken relative to the heading the car has in a steady curve,
+        # (h0 + h1 v^2) x curvature, e.g. ``HEADING_REF``. None is the driver of the earlier experiments: there the steady
+        # heading (2.2 deg at 35 km/h, 0.3 deg at 80 km/h in the 100 m curve) acts as an error and the car runs up to 0.8 m
+        # inside the lane centre at low speed. lk_y: gain on the lane offset, deg handwheel per m (with the heading gain of
+        # 10 deg per deg, 10 looks 57 m ahead and 30 looks 19 m ahead). lk_i: integral gain, deg handwheel per m s
+        self.lk_i, self.lat_i, self.heading_ref, self.lk_y = lk_i, 0.0, heading_ref, lk_y
         self.track, self.policy, self.period, self.mass = track, policy, period, mass
         self.levels, self.amp_max, self.rate, self.retreat = levels, amp_max, rate, retreat
         self.e_stop, self.excess_min, self.slip_stop, self.fz_floor, self.slip_guard = e_stop, excess_min, slip_stop, fz_floor, slip_guard
@@ -180,10 +196,10 @@ class Pilot(pc._Base):
             return False
         nxt = self.track.next_curve(s)
         if nxt is None:
-            return self.track.length - s > v * CYCLE_GUESS
+            return self.track.length - s > v * self.cycle_guess
         d_brake = max(v ** 2 - curve_speed(self.belief, self.v_set) ** 2, 0.0) / (2.0 * brake_rate(self.belief))
         d_worst = max(v ** 2 - curve_speed(MU_SNOW, self.v_set) ** 2, 0.0) / (2.0 * brake_rate(MU_SNOW))      # room to still react to the worst result
-        return nxt[0] - s > max(d_brake, d_worst) + v * CYCLE_GUESS
+        return nxt[0] - s > max(d_brake, d_worst) + v * self.cycle_guess
 
     def _abort(self, t: float, why: str) -> None:
         self.events.append({"t": t, "what": f"cycle aborted: {why}"})
@@ -338,7 +354,13 @@ class Pilot(pc._Base):
                 limit = 1.15 * self.mass * a_b
                 self.f_long = float(np.clip(ff + KP_V * err + self.cruise_i, -limit, min(3000.0, 0.4 * self.belief * self.mass * G)))
             kappa = self.track.curvature(s + T_PREVIEW * v)
-            self.steer = float(np.clip((STEER_FF[0] + STEER_FF[1] * v ** 2) * kappa - LK_Y * meas["lat"] - LK_PSI * meas["heading"], -360.0, 360.0))
+            if self.lk_i > 0.0:
+                self.lat_i = float(np.clip(self.lat_i + meas["lat"] * DT, -LK_I_MAX / self.lk_i, LK_I_MAX / self.lk_i))
+            heading = meas["heading"]
+            if self.heading_ref is not None:
+                heading -= (self.heading_ref[0] + self.heading_ref[1] * v ** 2) * self.track.curvature(s)
+            self.steer = float(np.clip((STEER_FF[0] + STEER_FF[1] * v ** 2) * kappa - self.lk_y * meas["lat"] - LK_PSI * heading - self.lk_i * self.lat_i,
+                                       -360.0, 360.0))
         if "balance" in self.curve_ctrl:
             self._balance(meas, nxt is not None and s > nxt[0] - 5.0)
         if "groundhook" in self.curve_ctrl and self.state == "idle" and t > 1.0:
@@ -397,7 +419,7 @@ def _run_once(cs, zones, pilot, track, noise, rng, static, duration, steer_scrip
     tq, cut = np.zeros(4), np.zeros(4, dtype=bool)
     hint, k_end = 0, n
     zero = np.zeros(4)
-    with cs.session(start_time=0.0, stop_time=duration + DT, initial_inputs=pc._inputs(zero, tq, zero, mu_at(zones, 0.0))) as sess:
+    with cs.session(start_time=0.0, stop_time=duration + DT, initial_inputs=pc._inputs(zero, tq, zero, mu_wheels(zones, 0.0))) as sess:
         for k in range(n):
             t = k * DT
             out = sess.get_reals(OUT)
@@ -418,14 +440,13 @@ def _run_once(cs, zones, pilot, track, noise, rng, static, duration, steer_scrip
                 "ax": out["Ax"] * G + noise.ax * rng.standard_normal(),
                 "tq": tq.copy(), "s": s, "v": vx / 3.6, "lat": lat, "heading": float(np.rad2deg(heading)),
                 # plant values, only used by the curve suspension study (Pilot._balance)
-                "fz_true": tr["Fz"], "fx_true": tr["Fx"], "fy_true": tr["Fy"], "mu_true": np.array([mu_at(zones, s)] * 2 + [mu_at(zones, s - WHEELBASE)] * 2),
+                "fz_true": tr["Fz"], "fx_true": tr["Fx"], "fy_true": tr["Fy"], "mu_true": mu_wheels(zones, s),
             }
             tq_cmd, force = pilot.step(t, meas)
             slip_abs = np.abs(tr["Kappa"])
             cut = np.where(slip_abs > 0.15, True, np.where(slip_abs < 0.05, False, cut))    # ABS / traction backstop
             tq += DT / pc.TC_MOTOR * (np.where(cut, 0.0, tq_cmd) - tq)
-            mu_f, mu_r = mu_at(zones, s), mu_at(zones, s - WHEELBASE)
-            mu_now = np.array([mu_f, mu_f, mu_r, mu_r])
+            mu_now = mu_wheels(zones, s)
             steer = pilot.steer if steer_script is None else float(steer_script(t))
             sess.set_reals(pc._inputs(force, tq, zero if road is None else road.heights(s), mu_now, steer))
             sess.do_step(t, DT)
@@ -537,6 +558,7 @@ def main() -> None:
     parser.add_argument("--steering", action="store_true", help="identify the steering feed-forward and stop")
     parser.add_argument("--video", action="store_true", help="run with an FMU that also writes the VS Visualizer scene (one per scenario and policy)")
     parser.add_argument("--tag", default="")
+    parser.add_argument("--method", default="load", choices=["load", "track"], help="friction probe of the scenario runs: load-shift cycle, or limit tracking (probe_track)")
     args = parser.parse_args()
     if not pc.DST_FMU.exists():
         pc.build()
@@ -545,6 +567,14 @@ def main() -> None:
     cal = pc.calibrate(cs, out)
     noise, track = pc.Noise(), Track()
     mass = float(cal.static.sum() / G)
+
+    def pilot_of(track, policy):
+        if args.method == "track":
+            from risk_aware_active_suspension.review import probe_track as pt      # imports this module
+
+            return pt.TrackPilot(track, cal, noise, args.seed, policy, args.period, mass, track_kw=pt.RATES["quick"])
+        return Pilot(track, cal, noise, args.seed, policy, args.period, mass)
+
     if args.steering:
         steering_gain(cs, cal, track, noise)
         return
@@ -595,10 +625,11 @@ def main() -> None:
                     from risk_aware_active_suspension.review import build_probe_fmu
 
                     plant = CarSimFmuPlant(build_probe_fmu.build(zones, name=f"{name}_{policy}", track=track))
-                log, pilot = run(plant, zones, lambda: Pilot(track, cal, noise, args.seed, policy, args.period, mass), track, noise, args.seed, cal.static)
+                log, pilot = run(plant, zones, lambda: pilot_of(track, policy), track, noise, args.seed, cal.static)
                 row = {"scenario": name, "policy": policy, "period_s": args.period, **summarise(log, pilot, track, zones)}
                 rows.append(row)
-                save_log(out / f"{name}_{policy}", log, pilot, zones, {"scenario": name, "policy": policy, "period": args.period, "straight": STRAIGHT[name]})
+                save_log(out / f"{name}_{policy}", log, pilot, zones, {"scenario": name, "policy": policy, "period": args.period, "straight": STRAIGHT[name],
+                                                                         "method": args.method})
                 if args.video:
                     run_dir = build_probe_fmu.DATA / "Results" / build_probe_fmu.demo_run(f"{name}_{policy}")
                     for ext in ("vs", "vsb"):

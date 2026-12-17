@@ -14,6 +14,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.ticker
 import numpy as np
 
 from risk_aware_active_suspension.review.paper_experiments import FOLDER, OUT_ROOT, ROUTE, ROUTE_ZONES, write_csv
@@ -498,10 +499,509 @@ def e5(out: Path) -> None:
               f"min wheel load {r['min_wheel_load_passive_N']:.0f} -> {r['min_wheel_load_balance_N']:.0f} N")
 
 
+def e3tire(out: Path) -> None:
+    """Load-sensitive tire: the estimate against the tire's friction at the load of the probe wheel and against the
+    friction of the whole vehicle at its static wheel loads; the curve check."""
+    from risk_aware_active_suspension.review import build_probe_fmu as fmu
+
+    tires = [("ls00", fmu.DST_RUN, "original\n(3 % per 4 kN,\nnone below 1.6 kN)"), ("ls10", "Run_probe_ls10", "10 % per 4 kN"), ("ls20", "Run_probe_ls20", "20 % per 4 kN")]
+    cal = read_json(OUT_ROOT / "_calibration" / "calibration.json")
+    static = np.array(cal["static_load_N"])
+    table, curves = [], []
+    for tire, run, _ in tires:
+        peak = fmu.tire_peak(run)
+        vehicle = float((peak(static) * static).sum() / static.sum())
+        rows = [r for r in read(out / f"accuracy_{tire}.csv") if r["accepted"]]
+        for case in ("no gain errors", "assumed errors"):
+            for mu in sorted({r["mu_road"] for r in rows}) + ["all"]:
+                g = [r for r in rows if r["case"] == case and (mu == "all" or r["mu_road"] == mu)]
+                road, hat, load = (np.array([r[k] for r in g]) for k in ("mu_road", "mu_hat", "rear_load_min_N"))
+                e_probe, e_veh = hat / (road * peak(load)) - 1.0, hat / (road * vehicle) - 1.0
+                table.append({"tire": tire, "case": case, "mu_road": mu, "accepted": len(g), "probe_wheel_load_N": float(load.mean()),
+                              "peak_over_mu_at_800N": float(peak(800.0)), "peak_over_mu_vehicle_static": vehicle, "peak_over_mu_at_6kN": float(peak(6000.0)),
+                              "error_vs_probe_load_mean": float(e_probe.mean()), "error_vs_probe_load_sd": float(e_probe.std()),
+                              "error_vs_vehicle_mean": float(e_veh.mean()), "error_vs_vehicle_sd": float(e_veh.std()),
+                              "error_vs_6kN_wheel_mean": float((hat / (road * peak(6000.0)) - 1.0).mean()),
+                              "within_10pct_of_vehicle": float(np.mean(np.abs(e_veh) <= 0.10)), "above_vehicle_by_10pct": float(np.mean(e_veh > 0.10)),
+                              "error_vs_vehicle_max": float(e_veh.max())})
+        if (out / f"curve_{tire}.csv").exists():
+            for r in read(out / f"curve_{tire}.csv"):
+                curves.append({k: r[k] for k in ("tire", "surface", "mu_road", "policy", "seed", "belief_at_entry", "entry_speed_kmh", "friction_use_max",
+                                                 "max_lane_offset_m", "outcome")})
+    write_csv(out / "accuracy_summary.csv", table)
+    if curves:
+        write_csv(out / "curve_summary.csv", curves)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.6), sharey=True)
+    for ax, case in zip(axes, ("no gain errors", "assumed errors")):
+        for (key, label, color), off in zip((("probe_load", "against the tire's friction at the load of the probe wheel", C1),
+                                             ("vehicle", "against the vehicle's friction at static wheel loads", C2)), (-0.09, 0.09)):
+            rs = [next(r for r in table if r["tire"] == t and r["case"] == case and r["mu_road"] == "all") for t, _, _ in tires]
+            y, sd = [100 * r[f"error_vs_{key}_mean"] for r in rs], [100 * r[f"error_vs_{key}_sd"] for r in rs]
+            ax.errorbar(np.arange(3) + off, y, yerr=sd, color=color, linewidth=0, elinewidth=2.0, marker="o", markersize=8, markeredgecolor="white",
+                        markeredgewidth=2.0, label=label, zorder=4)
+            for x, v in zip(np.arange(3) + off, y):
+                ax.annotate(f"{v:+.0f}", (x, v), xytext=(9 if off > 0 else -9, 0), textcoords="offset points", ha="left" if off > 0 else "right", va="center",
+                            fontsize=10, color=INK)
+        ax.axhline(0, color=INK2, linewidth=1.0, zorder=2)
+        ax.set_xticks(np.arange(3), [lab for _, _, lab in tires])
+        ax.set_xlim(-0.5, 2.5)
+        ax.set_title(f"{case.capitalize()}: error of the accepted estimates  [%]\ndot: mean, bar: one standard deviation")
+        style(ax, "fall of the tire's peak friction with load")
+    axes[0].legend(loc="upper left", fontsize=10)
+    axes[0].set_ylim(-30, 35)
+    fig.tight_layout()
+    fig.savefig(out / "fig_load_sensitive_tire.png")
+    plt.close(fig)
+
+
+def track(new_root: Path, old_root: Path = OUT_ROOT) -> None:
+    """Tables of the runs with the limit-tracking probe (``--cycles track``) next to the earlier sequences."""
+    q = lambda v, p: float(np.nanpercentile(np.asarray(v, dtype=float), p))   # noqa: E731
+
+    # --- E1: body motion and ride on a straight road, worst of the three surfaces per speed
+    keys = (("pitch_peak_deg", "pitch_deg"), ("roll_peak_deg", "roll_deg"), ("aw_total_m_s2", "aw_m_s2"), ("ax_peak_m_s2", "ax_peak_m_s2"),
+            ("yaw_rate_peak_deg_s", "yaw_rate_deg_s"), ("lane_offset_peak_m", "lane_offset_m"))
+    rows = []
+    for root, case, name in ((old_root, "probing", "standard"), (old_root, "probing, fast cycle", "fast"), (new_root, "probing, track cycle", "track")):
+        data = [r for r in read(root / FOLDER["e1"] / "comfort_by_speed.csv") if r["case"] == case]
+        ref = {r["speed_kmh"]: r["power_kW"] for r in read(root / FOLDER["e1"] / "comfort_by_speed.csv") if r["case"] == "no probing"}
+        for v in sorted({r["speed_kmh"] for r in data}):
+            g = [r for r in data if r["speed_kmh"] == v]
+            rows.append({"sequence": name, "speed_kmh": v, **{short: max(r[f"run_{k}"] for r in g) for k, short in keys},
+                         "probe_time_share": float(np.mean([r["probe_time_share"] for r in g])), "extra_power_kW": float(np.mean([r["power_kW"] for r in g]) - ref[v])})
+    write_csv(new_root / FOLDER["e1"] / "comfort_vs_previous.csv", rows)
+
+    # --- E2: probing period
+    rows = []
+    for root, cycles in ((old_root, ("standard", "fast")), (new_root, ("track",))):
+        runs, changes = read(root / FOLDER["e2"] / "delay_runs.csv"), read(root / FOLDER["e2"] / "delay_changes.csv")
+        curve = read(root / FOLDER["e2"] / "curve_outcome.csv") if (root / FOLDER["e2"] / "curve_outcome.csv").exists() else []
+        for cycle in cycles:
+            for T in sorted({r["period_s"] for r in runs if r["cycle"] == cycle}):
+                rs = [r for r in runs if r["cycle"] == cycle and r["period_s"] == T]
+                d = [c["delay_s"] for c in changes if c["cycle"] == cycle and c["period_s"] == T]
+                cu = [c for c in curve if c["cycle"] == cycle and c["period_s"] == T]
+                rows.append({"sequence": cycle, "period_s": T, "probe_every_s": float(np.mean([r["cycle_every_s"] for r in rs])),
+                             "probe_time_s": float(np.nanmean([r["cycle_time_mean_s"] for r in rs])), "probe_time_share": float(np.mean([r["probe_time_share"] for r in rs])),
+                             "extra_power_kW": float(np.mean([r["power_kW"] for r in rs]) - 7.7), "delay_median_s": q(d, 50), "delay_p90_s": q(d, 90),
+                             "delay_max_s": float(np.nanmax(d)), "missed": int(np.isnan(np.asarray(d, dtype=float)).sum()), "changes": len(d),
+                             "aw_m_s2": float(np.mean([r["cruise_aw_total_m_s2"] for r in rs])),
+                             "curve_in_lane": sum(c["outcome"] == "stays in lane" for c in cu), "curve_runs": len(cu)})
+    write_csv(new_root / FOLDER["e2"] / "period_vs_previous.csv", rows)
+
+    # --- E3: accuracy
+    rows = []
+    for root, cycles in ((old_root, ("standard", "fast")), (new_root, ("track",))):
+        data = read(root / FOLDER["e3"] / "accuracy.csv")
+        for cycle in cycles:
+            for mu in sorted({r["mu_true"] for r in data}) + ["all"]:
+                every = [r for r in data if r["cycle"] == cycle and (mu == "all" or r["mu_true"] == mu)]
+                e = np.array([r["rel_error"] for r in every if r["accepted"]])
+                first = []
+                for m_, sd_ in sorted({(r["mu_true"], r["seed"]) for r in every}):
+                    t = [r["t"] for r in every if r["mu_true"] == m_ and r["seed"] == sd_ and r["accepted"]]
+                    first.append(min(t) - 1.5 if t else np.nan)
+                rows.append({"sequence": cycle, "mu_true": mu, "probes": len(every), "accepted": len(e), "error_mean": float(e.mean()), "error_sd": float(e.std()),
+                             "within_10pct": float(np.mean(np.abs(e) <= 0.10)), "within_15pct": float(np.mean(np.abs(e) <= 0.15)),
+                             "error_min": float(e.min()), "error_max": float(e.max()), "probe_time_s": float(np.mean([r["duration_s"] for r in every if r["accepted"]])),
+                             "first_estimate_mean_s": float(np.nanmean(first)), "first_estimate_max_s": float(np.nanmax(first)), "runs_without_estimate": int(np.isnan(first).sum())})
+    write_csv(new_root / FOLDER["e3"] / "accuracy_vs_previous.csv", rows)
+    rows = []
+    for root, name in ((old_root, "fast"), (new_root, "track")):
+        data = read(root / FOLDER["e3"] / "error_budget.csv")
+        for case in dict.fromkeys(r["case"] for r in data):
+            for mu in sorted({r["mu_true"] for r in data}):
+                g = [r for r in data if r["case"] == case and r["mu_true"] == mu]
+                e = np.array([r["rel_error"] for r in g if r["accepted"]])
+                rows.append({"sequence": name, "case": case, "mu_true": mu, "probes": len(g), "accepted": len(e), "error_mean": float(e.mean()) if len(e) else np.nan,
+                             "error_sd": float(e.std()) if len(e) else np.nan, "within_10pct": float(np.mean(np.abs(e) <= 0.10)) if len(e) else np.nan})
+    write_csv(new_root / FOLDER["e3"] / "error_budget_vs_previous.csv", rows)
+
+    # --- E4: curves
+    rows = []
+    for root, name in ((old_root, "standard"), (new_root, "track")):
+        for r in read(root / FOLDER["e4"] / "single_curve.csv"):
+            if r["policy"] == "probing" or root == new_root:
+                rows.append({"sequence": name if r["policy"] == "probing" else "-", **{k: r.get(k) for k in ("scenario", "policy", "seed", "belief_at_entry", "entry_speed_kmh",
+                             "friction_use_max", "avail_fx_min_g", "avail_fy_min_g", "max_lane_offset_m", "outcome", "time_s", "power_kW", "probe_time_share")}})
+    write_csv(new_root / FOLDER["e4"] / "single_curve_vs_previous.csv", rows)
+    rows = []
+    for root, name in ((old_root, "standard"), (new_root, "track")):
+        totals, curves = read(root / FOLDER["e4"] / "route_totals.csv"), read(root / FOLDER["e4"] / "route_curves.csv")
+        for r in totals:
+            if r["policy"] == "probing" or root == new_root:
+                cu = [c for c in curves if c["policy"] == r["policy"] and c["seed"] == r["seed"]]
+                rows.append({"sequence": name if r["policy"] == "probing" else "-", "policy": r["policy"], "seed": r["seed"], "finished": r["finished"], "time_s": r["time_s"],
+                             "curves_in_lane": r["curves_in_lane"], "max_lane_offset_m": r["max_lane_offset_m"], "energy_kWh": r["energy_kWh"],
+                             "belief_at_entry": " / ".join(f"{c['belief_at_entry']:.2f}" for c in cu if c.get("reached")),
+                             "entry_speed_kmh": " / ".join(f"{c['entry_speed_kmh']:.0f}" for c in cu if c.get("reached")),
+                             "friction_use_max": " / ".join(f"{c['friction_use_max']:.2f}" for c in cu if c.get("reached")),
+                             "probe_time_share": r.get("probe_time_share"), "power_kW": r.get("power_kW")})
+    write_csv(new_root / FOLDER["e4"] / "route_vs_previous.csv", rows)
+
+
+def read_json(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+SPEED_RAMP = ("#84b9f3", "#519ced", "#257de0", "#1b64be", "#0e3d7e")      # one hue, light to dark: 40 to 120 km/h (validated as an ordinal ramp)
+WINTER_PANELS = [("run_aw_total_m_s2", "Weighted acceleration (ISO 2631-1), r.m.s.  [m/s²]", 1.0), ("run_ax_peak_m_s2", "Longitudinal acceleration, peak  [m/s²]", 1.0),
+                 ("run_yaw_rate_peak_deg_s", "Yaw rate, peak  [deg/s]", 1.0), ("run_lane_offset_peak_m", "Lane offset, peak  [m]", 1.0),
+                 ("ax_peak_share_of_grip", "Longitudinal acceleration peak, share of the road's grip  [%]", 100.0),
+                 ("lateral_reserve_min", "Side force still available, lowest value  [% of the road's grip]", 100.0)]
+
+
+def e6(out: Path) -> None:
+    """Winter roads: collects the rows of the runs, writes the tables and two figures per probe sequence."""
+    from risk_aware_active_suspension.review.paper_experiments import WINTER
+
+    data = [read_json(f) for f in sorted((out / "rows").glob("*.json"))]
+    rows, est = [d["row"] for d in data], [e for d in data for e in d["estimates"]]
+    write_csv(out / "winter_runs.csv", rows)
+    write_csv(out / "winter_estimates.csv", est)
+    speeds = sorted({r["speed_kmh"] for r in rows})
+    cycles = [c for c in ("track", "fast", "standard") if any(r["cycle"] == c for r in rows)]
+    uniform = sorted((n for n, (mu, _) in WINTER.items() if isinstance(mu, float)), key=lambda n: WINTER[n][0])
+    mixed = [n for n in WINTER if n not in uniform]
+    get = lambda cycle, name, v, key: next((r[key] for r in rows if r["cycle"] == cycle and r["scenario"] == name and r["speed_kmh"] == v), np.nan)   # noqa: E731
+
+    # table: per road and sequence, the worst value over the speeds
+    table = []
+    for cycle in cycles:
+        for name in WINTER:
+            sel = [r for r in rows if r["cycle"] == cycle and r["scenario"] == name]
+            if not sel:
+                continue
+            worst = lambda key, f=max: f(r[key] for r in sel)       # noqa: E731
+            err = [r["error_mean"] for r in sel if np.isfinite(r["error_mean"])]
+            table.append({"cycle": cycle, "scenario": name, "road": WINTER[name][1], "mu_low": sel[0]["mu_low"], "mu_high": sel[0]["mu_high"], "speeds": len(sel),
+                          "aw_m_s2": worst("run_aw_total_m_s2"), "ax_peak_m_s2": worst("run_ax_peak_m_s2"), "ax_peak_share_of_grip": worst("ax_peak_share_of_grip"),
+                          "pitch_deg": worst("run_pitch_peak_deg"), "roll_deg": worst("run_roll_peak_deg"), "yaw_rate_deg_s": worst("run_yaw_rate_peak_deg_s"),
+                          "lane_offset_m": worst("run_lane_offset_peak_m"), "speed_dev_kmh": worst("run_speed_dev_peak_kmh"),
+                          "slip_peak_front": worst("slip_peak_front"), "slip_peak_rear": worst("slip_peak_rear"), "backstop_ms": worst("backstop_ms"),
+                          "lateral_reserve_min": worst("lateral_reserve_min", min), "lateral_reserve_idle_min": worst("lateral_reserve_idle", min),
+                          "cycles": sum(r["cycles"] for r in sel), "aborted": sum(r["aborted"] for r in sel), "accepted": sum(r["accepted"] for r in sel),
+                          "error_mean_low": min(err) if err else np.nan, "error_mean_high": max(err) if err else np.nan,
+                          "belief_low": worst("belief_low", min), "belief_high": worst("belief_high")})
+    write_csv(out / "winter_summary.csv", table)
+
+    for cycle in cycles:
+        # uniform roads: each measure against the road friction, one line per speed
+        fig, axes = plt.subplots(2, 3, figsize=(15.5, 7.8))
+        xs = np.arange(len(uniform))
+        for ax, (key, title, scale) in zip(axes.ravel(), WINTER_PANELS):
+            for v, color in zip(speeds, SPEED_RAMP):
+                ax.plot(xs, [scale * get(cycle, n, v, key) for n in uniform], color=color, linewidth=2.0, marker="o", markersize=6.5, markeredgecolor="white",
+                        markeredgewidth=1.2, label=f"{v:.0f} km/h", zorder=4)
+            ax.set_title(title, fontsize=11.5)
+            ax.set_xticks(xs)
+            ax.set_xticklabels([f"{WINTER[n][0]:.2f}\n" + WINTER[n][1].lower().replace(" ", "\n") for n in uniform], fontsize=9.5)
+            ax.set_ylim(bottom=0)
+            style(ax, "road friction")
+        axes[0, 0].axhline(0.315, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+        axes[0, 0].text(xs[0], 0.315, "0.315: below this ISO 2631-1 rates a ride as not uncomfortable", fontsize=9.5, color=INK2, va="bottom")
+        axes[0, 0].set_ylim(0, 0.36)
+        axes[1, 2].set_ylim(0, 105)
+        axes[0, 1].legend(loc="upper left", fontsize=10, ncol=2)
+        fig.tight_layout(w_pad=2.0, h_pad=1.6)
+        fig.savefig(out / f"fig_winter_vs_friction_{cycle}.png")
+        plt.close(fig)
+
+        # roads that are not uniform, against the uniform wet road and the uniform ice
+        series = [("wet", "wet asphalt (uniform)", REF, "o"), ("ice010", "smooth ice (uniform)", C1, "o"), ("split_snow_wet", "packed snow left, wet asphalt right", C2, "s"),
+                  ("split_ice_wet", "ice left, wet asphalt right", C3, "D"), ("patches", "wet asphalt with ice patches", C4, "^")]
+        panels = WINTER_PANELS[:4] + [("backstop_ms", "Time with a wheel beyond 15 % slip  [ms in 28 s]", 1.0), ("lateral_reserve_min", WINTER_PANELS[5][1], 100.0)]
+        fig, axes = plt.subplots(2, 3, figsize=(15.5, 7.8))
+        for ax, (key, title, scale) in zip(axes.ravel(), panels):
+            for name, label, color, marker in series:
+                ax.plot(speeds, [scale * get(cycle, name, v, key) for v in speeds], color=color, linewidth=2.0, marker=marker, markersize=6.5, markeredgecolor="white",
+                        markeredgewidth=1.2, label=label, zorder=4)
+            ax.set_title(title, fontsize=11.5)
+            ax.set_xticks(speeds)
+            ax.set_ylim(bottom=0)
+            style(ax, "speed  [km/h]")
+        axes[0, 0].axhline(0.315, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+        axes[0, 0].text(speeds[0], 0.315, "0.315: ISO 2631-1 \"not uncomfortable\" limit", fontsize=9.5, color=INK2, va="bottom")
+        axes[0, 0].set_ylim(0, max(0.36, axes[0, 0].get_ylim()[1]))
+        axes[1, 2].set_ylim(0, 105)
+        axes[0, 1].legend(loc="upper left", fontsize=9.5)
+        fig.tight_layout(w_pad=2.0, h_pad=1.6)
+        fig.savefig(out / f"fig_winter_mixed_roads_{cycle}.png")
+        plt.close(fig)
+
+    # two consecutive probes at 80 km/h (one per rear wheel): uniform ice, and ice under the left wheels only
+    names = ("front left", "front right", "rear left", "rear right")
+    for cycle in cycles:
+        logs = [(n, title, out / "logs" / f"v080_{n}_{cycle}.npz") for n, title in (("ice010", "smooth ice, friction 0.10"), ("split_ice_wet", "ice left (0.10), wet asphalt right (0.50)"))]
+        if not all(f.exists() for _, _, f in logs):
+            continue
+        fig, axes = plt.subplots(4, 2, figsize=(14.5, 10.0), sharex=True, sharey="row")
+        for col, (name, title, f) in enumerate(logs):
+            log = dict(np.load(f))
+            t = log["t"]
+            t0 = t[np.flatnonzero(log["state"] > 0)[0]] - 0.4
+            m = (t >= t0) & (t <= t0 + (4.6 if cycle == "track" else 7.0))
+            for w, color in enumerate((C1, C2, C3, C4)):
+                axes[0, col].plot(t[m] - t0, log["fz"][m, w] / 1e3, color=color, linewidth=1.7, label=names[w])
+                axes[1, col].plot(t[m] - t0, log["fx"][m, w] / 1e3, color=color, linewidth=1.7)
+                axes[1, col].plot(t[m] - t0, log["mu"][m, w] * log["fz"][m, w] / 1e3 * np.where(w < 2, 1.0, -1.0), color=color, linewidth=0.9, linestyle=(0, (2, 2)))
+                axes[2, col].plot(t[m] - t0, 100.0 * np.abs(log["kappa"][m, w]), color=color, linewidth=1.7)
+            axes[3, col].plot(t[m] - t0, log["r"][m], color=C1, linewidth=1.7, label="yaw rate  [deg/s]")
+            axes[3, col].plot(t[m] - t0, log["ax"][m], color=C2, linewidth=1.7, label="longitudinal acceleration  [m/s²]")
+            axes[0, col].set_title(f"{title}\nWheel loads  [kN]")
+            axes[1, col].set_title("Longitudinal tire forces  [kN]   (dotted: friction limit of each wheel, drive up, brake down)")
+            axes[2, col].set_title("Wheel slip, magnitude  [%]")
+            axes[3, col].set_title("Vehicle response")
+            axes[3, col].set_xlabel("time from the start of the first probe  [s]")
+            for ax in axes[:, col]:
+                style(ax)
+        axes[0, 0].set_ylim(0, 9.5)
+        axes[1, 0].set_ylim(-1.3, 1.3)
+        axes[2, 0].axhline(15.0, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+        axes[2, 1].axhline(15.0, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+        axes[2, 0].text(0.0, 15.0, "15 %: the backstop takes the torque away", fontsize=9.5, color=INK2, va="bottom")
+        axes[0, 0].legend(ncol=4, loc="upper right", fontsize=9.5)
+        axes[3, 0].legend(ncol=2, loc="upper right", fontsize=9.5)
+        fig.tight_layout(h_pad=1.2, w_pad=1.5)
+        fig.savefig(out / f"fig_probe_on_ice_80kmh_{cycle}.png")
+        plt.close(fig)
+
+    print("E6 summary (worst value over the speeds)")
+    for r in table:
+        print(f"  {r['cycle']:6s} {r['scenario']:15s}: aw {r['aw_m_s2']:.3f} m/s2, ax peak {r['ax_peak_m_s2']:.2f} m/s2 ({100 * r['ax_peak_share_of_grip']:.0f} % of grip), roll {r['roll_deg']:.3f} deg, "
+              f"yaw {r['yaw_rate_deg_s']:.2f} deg/s, lane {r['lane_offset_m']:.3f} m, slip f/r {100 * r['slip_peak_front']:.1f}/{100 * r['slip_peak_rear']:.1f} %, backstop {r['backstop_ms']:.0f} ms, "
+              f"lateral reserve {r['lateral_reserve_min']:.2f} (idle {r['lateral_reserve_idle_min']:.2f}), accepted {r['accepted']}/{r['cycles']} ({r['aborted']} aborted), "
+              f"error {100 * r['error_mean_low']:+.0f} to {100 * r['error_mean_high']:+.0f} %, belief {r['belief_low']:.2f}-{r['belief_high']:.2f}")
+
+
+ROAD_STYLE = {"dry": (C1, "o"), "wet": (C2, "s"), "snow": (C3, "D"), "ice": (C4, "^")}
+
+
+def e7(out: Path) -> None:
+    """Friction error in the curve: tables, the response to a given error, and the runs with the probe in the loop."""
+    from risk_aware_active_suspension.review.paper_experiments import E7_PROBES, E7_ROADS
+
+    rows = [read_json(f)["row"] for f in sorted((out / "rows").glob("*.json"))]
+    sweep = sorted((r for r in rows if r["part"] == "given value"), key=lambda r: (list(E7_ROADS).index(r["road"]), r["ratio_given"]))
+    probe = [r for r in rows if r["part"] == "probing"]
+    roads = [n for n in E7_ROADS if any(r["road"] == n for r in rows)]
+    base = {n: next(r for r in sweep if r["road"] == n and abs(r["ratio_given"] - 1.0) < 1e-6) for n in roads if any(r["road"] == n for r in sweep)}
+    for r in rows:
+        if r["road"] in base:
+            r["time_vs_accurate_s"] = r["time_s"] - base[r["road"]]["time_s"]
+            r["entry_speed_vs_accurate"] = r["entry_speed_kmh"] / base[r["road"]]["entry_speed_kmh"] - 1.0
+    write_csv(out / "curve_vs_friction_error.csv", sweep)
+    write_csv(out / "curve_with_probing.csv", probe)
+
+    # per road: where the response to an overestimate turns into leaving the lane, and what an underestimate costs
+    table = []
+    for n in base:
+        sel = [r for r in sweep if r["road"] == n]
+        at = lambda ratio, key: next((r[key] for r in sel if abs(r["ratio_given"] - ratio) < 1e-6), np.nan)       # noqa: E731
+        bad = [r["ratio_given"] for r in sel if r["result"] != "stays in lane"]
+        off = [r["ratio_given"] for r in sel if r["result"] == "leaves road"]
+        row = {"road": n, "mu_true": E7_ROADS[n][0], "approach_kmh": E7_ROADS[n][2], "entry_speed_accurate_kmh": base[n]["entry_speed_kmh"],
+               "friction_use_accurate": base[n]["friction_use_max"], "offset_outside_accurate_m": base[n]["offset_outside_m"],
+               "largest_ratio_in_lane": max(r["ratio_given"] for r in sel if r["result"] == "stays in lane" and (not bad or r["ratio_given"] < min(bad))),
+               "smallest_ratio_out_of_lane": min(bad) if bad else np.nan, "smallest_ratio_off_road": min(off) if off else np.nan}
+        for ratio in (0.6, 0.8, 1.2, 1.4):
+            tag = f"x{ratio:.1f}"
+            row.update({f"friction_use_{tag}": at(ratio, "friction_use_max"), f"offset_outside_m_{tag}": at(ratio, "offset_outside_m"),
+                        f"time_vs_accurate_s_{tag}": at(ratio, "time_vs_accurate_s"), f"entry_speed_vs_accurate_{tag}": at(ratio, "entry_speed_vs_accurate")})
+        for cycle, _ in E7_PROBES:
+            pr = [r for r in probe if r["road"] == n and r["cycle"] == cycle]
+            if pr:
+                q = lambda key, f: f(r[key] for r in pr)       # noqa: E731
+                row.update({f"{cycle}_runs": len(pr), f"{cycle}_in_lane": sum(r["result"] == "stays in lane" for r in pr),
+                            f"{cycle}_ratio_min": q("ratio_at_entry", min), f"{cycle}_ratio_mean": float(np.mean([r["ratio_at_entry"] for r in pr])), f"{cycle}_ratio_max": q("ratio_at_entry", max),
+                            f"{cycle}_friction_use_min": q("friction_use_max", min), f"{cycle}_friction_use_max": q("friction_use_max", max),
+                            f"{cycle}_offset_outside_max_m": q("offset_outside_m", max), f"{cycle}_time_vs_accurate_mean_s": float(np.mean([r["time_vs_accurate_s"] for r in pr])),
+                            f"{cycle}_time_vs_accurate_max_s": q("time_vs_accurate_s", max)})
+        table.append(row)
+    write_csv(out / "summary_by_road.csv", table)
+
+    # figure 1: response to the ratio given to the planner; the band is where the probe put the planner (new sequence, all roads and seeds)
+    ticks = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 5.0, 8.0]
+    band = [r["ratio_at_entry"] for r in probe if r["cycle"] == E7_PROBES[0][0]]
+    panels = [("friction_use_max", "Friction in use in the curve, peak  [share of the road's grip]", 1.0, (0.0, 1.05)),
+              ("offset_outside_m", "Lane offset towards the outside of the curve, peak  [m]", 1.0, None),
+              ("entry_speed_vs_accurate", "Speed at the curve entry, against the accurate value  [%]", 100.0, None),
+              ("lateral_reserve_min", "Side force still available in the curve, lowest  [% of the road's grip]", 100.0, (0.0, 62.0))]
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.0))
+    for ax, (key, title, scale, ylim) in zip(axes.ravel(), panels):
+        if band:
+            ax.axvspan(min(band), max(band), color="#eef0f2", zorder=0)
+        ax.axvline(1.0, color=AXIS, linewidth=1.0, zorder=1)
+        for n in base:
+            sel = [r for r in sweep if r["road"] == n]
+            color, marker = ROAD_STYLE[n]
+            xs, ys = [r["ratio_given"] for r in sel], [min(scale * r[key], 6.0) if key == "offset_outside_m" else scale * r[key] for r in sel]
+            ax.plot(xs, ys, color=color, linewidth=2.0, marker=marker, markersize=6.5, markeredgecolor="white", markeredgewidth=1.2, zorder=4,
+                    label=f"{E7_ROADS[n][1].lower()}, friction {E7_ROADS[n][0]:.2f}")
+        ax.set_xscale("log")
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([f"{t:g}" for t in ticks])
+        ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+        ax.set_title(title, fontsize=11.5)
+        if ylim:
+            ax.set_ylim(*ylim)
+        style(ax, "friction value given to the planner / true friction")
+    axes[0, 0].axhline(cv.ETA_Y, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+    axes[0, 0].text(8.0, cv.ETA_Y, "planned: 0.70", fontsize=9.5, color=INK2, va="bottom", ha="right")
+    axes[0, 1].axhline(1.0, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+    axes[0, 1].text(0.6, 1.0, "1 m: edge of the lane", fontsize=9.5, color=INK2, va="bottom")
+    axes[0, 1].set_ylim(0.0, 6.3)
+    axes[0, 1].set_yticks([0, 1, 2, 3, 4, 5, 6])
+    axes[0, 1].set_yticklabels(["0", "1", "2", "3", "4", "5", "6 or more"])
+    if band:
+        axes[1, 0].text(float(np.sqrt(min(band) * max(band))), axes[1, 0].get_ylim()[1], "planner's value\nwith probing", fontsize=9.5, color=INK2, va="top", ha="center")
+    axes[0, 0].legend(loc="lower right", fontsize=10)
+    fig.tight_layout(w_pad=2.0, h_pad=1.8)
+    fig.savefig(out / "fig_curve_vs_friction_error.png")
+    plt.close(fig)
+
+    # figure 2: the probe in the loop, ten seeds per road and sequence
+    if probe:
+        panels = [("ratio_at_entry", "Planner's friction value at the curve entry / true friction", 1.0, 1.0), ("friction_use_max", "Friction in use in the curve, peak", 1.0, cv.ETA_Y),
+                  ("time_vs_accurate_s", "Time for straight and curve, against a planner with the true value  [s]", 1.0, 0.0)]
+        fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.8))
+        for ax, (key, title, scale, ref) in zip(axes, panels):
+            ax.axhline(ref, color=INK2, linewidth=1.0, linestyle=(0, (4, 3)), zorder=2)
+            for k, ((cycle, name), color, marker) in enumerate(zip(E7_PROBES, (C1, C2), ("o", "s"))):
+                for i, n in enumerate(roads):
+                    ys = sorted(scale * r[key] for r in probe if r["road"] == n and r["cycle"] == cycle)
+                    x = i + (k - 0.5) * 0.32
+                    ax.scatter(np.full(len(ys), x) + np.linspace(-0.09, 0.09, len(ys)) if ys else [], ys, s=46, color=color, marker=marker, edgecolor="white", linewidth=1.0,
+                               zorder=4, label=name if i == 0 else None)
+            ax.set_xticks(range(len(roads)))
+            ax.set_xticklabels([f"{E7_ROADS[n][1].lower()}\n{E7_ROADS[n][0]:.2f}" for n in roads])
+            ax.set_title(title, fontsize=11.5)
+            style(ax)
+        axes[2].legend(loc="upper left", fontsize=10)
+        fig.tight_layout(w_pad=2.0)
+        fig.savefig(out / "fig_curve_with_probing.png")
+        plt.close(fig)
+
+    print("E7 summary")
+    for r in table:
+        print(f"  {r['road']:5s} mu {r['mu_true']:.2f}: accurate entry {r['entry_speed_accurate_kmh']:.1f} km/h, use {r['friction_use_accurate']:.2f}, outside {r['offset_outside_accurate_m']:.2f} m | "
+              f"in lane up to x{r['largest_ratio_in_lane']:.2f}, out of lane from x{r['smallest_ratio_out_of_lane']:.2f}, off the road from x{r['smallest_ratio_off_road']:.2f} | "
+              f"x0.6: use {r['friction_use_x0.6']:.2f}, {r['time_vs_accurate_s_x0.6']:+.1f} s; x0.8: use {r['friction_use_x0.8']:.2f}, {r['time_vs_accurate_s_x0.8']:+.1f} s; "
+              f"x1.2: use {r['friction_use_x1.2']:.2f}, outside {r['offset_outside_m_x1.2']:.2f} m; x1.4: use {r['friction_use_x1.4']:.2f}, outside {r['offset_outside_m_x1.4']:.2f} m")
+        for cycle, name in E7_PROBES:
+            if f"{cycle}_runs" in r:
+                print(f"        {name:17s}: {r[f'{cycle}_in_lane']}/{r[f'{cycle}_runs']} in lane, planner x{r[f'{cycle}_ratio_min']:.2f}-{r[f'{cycle}_ratio_max']:.2f} (mean {r[f'{cycle}_ratio_mean']:.2f}), "
+                      f"use {r[f'{cycle}_friction_use_min']:.2f}-{r[f'{cycle}_friction_use_max']:.2f}, outside up to {r[f'{cycle}_offset_outside_max_m']:.2f} m, "
+                      f"time {r[f'{cycle}_time_vs_accurate_mean_s']:+.1f} s (worst {r[f'{cycle}_time_vs_accurate_max_s']:+.1f} s)")
+
+
+def e8(out: Path) -> None:
+    """Estimator comparison: error of the estimate and time until it is available, per method and friction value."""
+    from risk_aware_active_suspension.review.paper_experiments import E8_BRAKE, E8_OURS, E8_TORQUE
+
+    rows = [read_json(f)["row"] for f in sorted((out / "rows").glob("*.json"))]
+    for r in rows:      # rows written before the speed reference of the probe runs was fixed (it was the first sample, which is zero)
+        if abs(r["dv_kmh"]) > 60.0:
+            r["dv_kmh"] = float("nan")
+    order = [label for _, label in E8_OURS] + [label for label, _ in E8_TORQUE] + [label for label, _ in E8_BRAKE]
+    methods = [m for m in order if any(r["method"] == m for r in rows)]
+    mus = sorted({r["mu_true"] for r in rows})
+    probes = [{"method": r["method"], "mu_true": r["mu_true"], "seed": r["seed"], "rel_error": e} for r in rows for e in r.get("all_rel_errors", [])]
+    write_csv(out / "runs.csv", [{k: v for k, v in r.items() if k != "all_rel_errors"} for r in rows])
+    write_csv(out / "probe_estimates.csv", probes)
+
+    def stats(sel: list[dict]) -> dict:
+        acc = [r for r in sel if r["accepted"]]
+        e = np.array([r["rel_error"] for r in acc])
+        t = np.array([r["time_s"] for r in acc])
+        mean = lambda key, grp=sel: float(np.nanmean([r[key] for r in grp])) if grp and np.isfinite([r[key] for r in grp]).any() else np.nan       # noqa: E731
+        return {"runs": len(sel), "with_estimate": len(acc), "share_with_estimate": len(acc) / max(len(sel), 1),
+                "error_mean": float(e.mean()) if len(e) else np.nan, "error_sd": float(e.std()) if len(e) else np.nan,
+                "abs_error_mean": float(np.abs(e).mean()) if len(e) else np.nan, "error_min": float(e.min()) if len(e) else np.nan, "error_max": float(e.max()) if len(e) else np.nan,
+                "within_10pct_of_estimates": float(np.mean(np.abs(e) <= 0.10)) if len(e) else np.nan, "within_15pct_of_estimates": float(np.mean(np.abs(e) <= 0.15)) if len(e) else np.nan,
+                "within_10pct_of_runs": float(np.sum(np.abs(e) <= 0.10)) / max(len(sel), 1), "within_15pct_of_runs": float(np.sum(np.abs(e) <= 0.15)) / max(len(sel), 1),
+                "time_median_s": float(np.median(t)) if len(t) else np.nan, "time_p90_s": float(np.percentile(t, 90)) if len(t) else np.nan, "time_max_s": float(t.max()) if len(t) else np.nan,
+                "axle_force_kN": mean("axle_force_max_N") / 1e3, "side_force_left": mean("lateral_reserve_min"), "rear_side_force_left": mean("rear_reserve_min"),
+                "energy_kJ": mean("energy_kJ", acc), "power_peak_kW": mean("power_peak_kW"), "speed_change_kmh": mean("dv_kmh"),
+                "ax_peak_m_s2": mean("ax_peak_m_s2"), "yaw_rate_peak_deg_s": mean("yaw_rate_peak_deg_s")}
+
+    by_mu = [{"method": m, "mu_true": mu, **stats([r for r in rows if r["method"] == m and r["mu_true"] == mu])} for m in methods for mu in mus
+             if any(r["method"] == m and r["mu_true"] == mu for r in rows)]
+    overall = [{"method": m, "mu_range": rng, **stats([r for r in rows if r["method"] == m and lo <= r["mu_true"] <= hi])}
+               for rng, lo, hi in (("0.1-1.0", 0.0, 2.0), ("0.2-1.0", 0.15, 2.0)) for m in methods]
+    write_csv(out / "summary_by_friction.csv", by_mu)
+    write_csv(out / "summary.csv", overall)
+    get = lambda m, mu, key: next((r[key] for r in by_mu if r["method"] == m and r["mu_true"] == mu), np.nan)       # noqa: E731
+
+    # figure 1: the two probes against the quicker torque ramp and the strongest braking event
+    shown = [m for m in (order[0], order[1], E8_TORQUE[-1][0], E8_BRAKE[-1][0]) if m in methods]
+    look = dict(zip(shown, zip((C1, C2, C3, C4), ("o", "s", "D", "^"))))
+    panels = [("error_mean", "Error of the estimate, mean and standard deviation  [%]", 100.0), ("within_10pct_of_runs", "Runs with an estimate within 10 % of the truth  [%]", 100.0),
+              ("time_median_s", "Time until the estimate is available, median  [s]", 1.0), ("axle_force_kN", "Largest axle force of the excitation  [kN]", 1.0),
+              ("rear_side_force_left", "Side force the rear axle can still give during the excitation, lowest  [%]", 100.0), ("energy_kJ", "Electrical energy for one estimate  [kJ]", 1.0)]
+    fig, axes = plt.subplots(2, 3, figsize=(16.0, 8.4))
+    for ax, (key, title, scale) in zip(axes.ravel(), panels):
+        for k, m in enumerate(shown):
+            color, marker = look[m]
+            ys = np.array([scale * get(m, mu, key) for mu in mus])
+            xs = np.array(mus) + (k - 1.5) * 0.012 * (key == "error_mean")
+            if key == "error_mean":
+                ax.errorbar(xs, ys, yerr=[scale * get(m, mu, "error_sd") for mu in mus], color=color, linewidth=1.2, capsize=2.5, fmt="none", zorder=3)
+            ax.plot(xs, ys, color=color, linewidth=2.0, marker=marker, markersize=6.5, markeredgecolor="white", markeredgewidth=1.2, label=m, zorder=4)
+        ax.set_title(title, fontsize=11.5)
+        ax.set_xticks(mus)
+        style(ax, "true road friction")
+    axes[0, 0].axhline(0.0, color=AXIS, linewidth=1.0, zorder=1)
+    axes[0, 1].set_ylim(0, 105)
+    axes[1, 1].set_ylim(0, 105)
+    for ax in (axes[0, 2], axes[1, 0], axes[1, 2]):
+        ax.set_ylim(bottom=0)
+    axes[0, 2].legend(loc="center right", fontsize=9.5, bbox_to_anchor=(1.0, 0.58))
+    fig.tight_layout(w_pad=2.0, h_pad=1.8)
+    fig.savefig(out / "fig_estimators_vs_friction.png")
+    plt.close(fig)
+
+    # figure 2: all methods, time against error (friction 0.2 to 1.0)
+    ov = [r for r in overall if r["mu_range"] == "0.2-1.0"]
+    fig, ax = plt.subplots(figsize=(9.6, 6.2))
+    for r in ov:
+        ours = r["method"] in order[:2]
+        ax.scatter(r["time_median_s"], 100.0 * r["abs_error_mean"], s=40.0 + 260.0 * r["share_with_estimate"], color=C1 if ours else C2 if r["method"].startswith("torque") else C4,
+                   edgecolor="white", linewidth=1.2, zorder=4)
+        below = r["method"] == E8_TORQUE[-1][0]       # this label would run into the one of the slower ramp
+        ax.annotate(f"{r['method']}\n{100 * r['share_with_estimate']:.0f} % of the runs give an estimate", (r["time_median_s"], 100.0 * r["abs_error_mean"]),
+                    xytext=(0, -14) if below else (9, 0), textcoords="offset points", fontsize=9.5, color=INK, va="top" if below else "center", ha="center" if below else "left")
+    ax.set_xlim(0.0, max(r["time_median_s"] for r in ov if np.isfinite(r["time_median_s"])) * 1.45)
+    ax.set_ylim(bottom=0)
+    ax.set_title("Estimate of the road friction: time against error (friction 0.2 to 1.0, ten noise seeds each)", fontsize=11.5)
+    ax.set_ylabel("mean absolute error of the estimates  [%]")
+    style(ax, "time until the estimate is available, median  [s]")
+    fig.tight_layout()
+    fig.savefig(out / "fig_time_vs_error.png")
+    plt.close(fig)
+
+    print("E8 summary")
+    for r in overall:
+        print(f"  mu {r['mu_range']} {r['method']:32s}: estimate in {r['with_estimate']:3d}/{r['runs']:3d} runs, error {100 * r['error_mean']:+5.1f} ± {100 * r['error_sd']:4.1f} % "
+              f"(|e| mean {100 * r['abs_error_mean']:4.1f} %, range {100 * r['error_min']:+.0f} to {100 * r['error_max']:+.0f} %), within 10 % {100 * r['within_10pct_of_estimates']:3.0f} % of estimates "
+              f"/ {100 * r['within_10pct_of_runs']:3.0f} % of runs, time median {r['time_median_s']:.2f} s (p90 {r['time_p90_s']:.2f}, max {r['time_max_s']:.2f}), "
+              f"axle force {r['axle_force_kN']:.1f} kN, side force left {100 * r['side_force_left']:.0f} % (rear axle {100 * r['rear_side_force_left']:.0f} %), "
+              f"{r['energy_kJ']:.1f} kJ, peak {r['power_peak_kW']:.0f} kW, speed {r['speed_change_kmh']:+.1f} km/h")
+
+
 def main() -> None:
     groups = sys.argv[1:] or ["e1", "e2", "e3", "e4", "e5"]
+    if groups[0] == "track":       # python -m ...paper_report track <folder of the runs with --cycles track>
+        track(Path(groups[1]))
+        return
+    if groups[0] in ("e6", "e7", "e8"):  # python -m ...paper_report e6 [folder that holds E6_winter_roads]
+        {"e6": e6, "e7": e7, "e8": e8}[groups[0]]((Path(groups[1]) if len(groups) > 1 else OUT_ROOT) / FOLDER[groups[0]])
+        return
     for g in groups:
-        {"e1": e1, "e2": e2, "e3": e3, "e4": e4, "e5": e5}[g](OUT_ROOT / FOLDER[g])
+        {"e1": e1, "e2": e2, "e3": e3, "e3tire": e3tire, "e4": e4, "e5": e5}[g](OUT_ROOT / FOLDER[g])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ import re
 import zipfile
 from pathlib import Path
 
+import numpy as np
+
 DATA = Path(r"C:\Users\Public\Documents\CarSim2019.1_Data")
 SRC_FMU = DATA / "Extensions" / "FMU_FMI" / "event_FMI2.fmu"
 DST_FMU = DATA / "Extensions" / "FMU_FMI" / "probe_FMI2.fmu"
@@ -48,6 +50,52 @@ OLD_ROAD = r"Roads\3D_Road\Road_3c09687f-3630-4619-9c60-5cf045f4e0a5.par"      #
 FLAT_ROAD = r"Roads\3D_Road\Road_ab537056-ed0a-4baf-a604-672fd56928e8.par"     # "2 km Square": flat, straight east
 
 
+FZ_NOM = 4000.0      # N, load at which the load-sensitive tire keeps the friction of the original table
+
+
+def tire_name(drop: float) -> str:
+    return f"ls{100.0 * drop:02.0f}"
+
+
+def _carpet(par: list[str], key: str) -> tuple[int, int, np.ndarray]:
+    """First ``key`` table of a run file: (first row, ENDTABLE row, table with the loads in row 0 and the slips in column 0)."""
+    i = next(k for k, ln in enumerate(par) if ln.startswith(key))
+    j = next(k for k in range(i, len(par)) if par[k].strip() == "ENDTABLE")
+    return i + 1, j, np.array([[float(v) for v in ln.split(",")] for ln in par[i + 1:j] if ln.strip()])     # written run files have blank lines
+
+
+def _load_sensitive(par: list[str], drop: float) -> list[str]:
+    """Fx and Fy tables whose peak friction falls by ``drop`` per FZ_NOM of load (linear in load).
+
+    Each load column is rescaled by similarity, F(slip) -> g F(slip / g), which changes the peak and keeps the slip
+    stiffness. Three columns are added below the first load of the table, where CarSim otherwise interpolates
+    towards zero force at zero load, i.e. with a constant friction coefficient."""
+    out, k = [], 0
+    while k < len(par):
+        out.append(par[k])
+        if par[k].startswith(("FX_TIRE_CARPET", "FY_TIRE_CARPET")):
+            a, b, tab = _carpet(par[k:], par[k].split()[0])
+            fz, slip, f = tab[0, 1:], tab[1:, 0], tab[1:, 1:]
+            low = np.array([0.25, 0.5, 0.75])
+            fz_new = np.concatenate([low * fz[0], fz])
+            f_new = np.column_stack([f[:, :1] * low, f])
+            for c, load in enumerate(fz_new):
+                g = 1.0 - drop * (load - FZ_NOM) / FZ_NOM
+                f_new[:, c] = g * np.interp(slip / g, np.concatenate([[0.0], slip]), np.concatenate([[0.0], f_new[:, c]]))
+            out.append(", ".join(["0"] + [f"{v:.2f}" for v in fz_new]))
+            out += [", ".join([f"{x:g}"] + [f"{v:.2f}" for v in row]) for x, row in zip(slip, f_new)]
+            k += b - 1
+        k += 1
+    return out
+
+
+def tire_peak(run: str = "Run_probe_fmu", key: str = "FX_TIRE_CARPET"):
+    """Peak force / load of a run file's tire table as a function of load (at the reference friction of the table)."""
+    _, _, tab = _carpet((DATA / "Results" / run / "Run_all.par").read_text(encoding="latin-1").splitlines(), key)
+    fz, peak = tab[0, 1:], tab[1:, 1:].max(axis=0)
+    return lambda load: np.interp(load, np.concatenate([[0.0], fz]), np.concatenate([peak[:1] / fz[:1], peak / fz]))
+
+
 def _expand(rel: str, animator: bool = False) -> list[str]:
     """A CarSim dataset with its linked datasets inlined (animator-only links are dropped unless ``animator``)."""
     out = [f"ENTER_PARSFILE {rel}"]
@@ -69,16 +117,24 @@ def _expand(rel: str, animator: bool = False) -> list[str]:
     return out + [f"EXIT_PARSFILE {rel}", ""]
 
 
-def build(scene_zones: list | None = None, name: str = "", track=None, speed: float | None = None) -> Path:
+def build(scene_zones: list | None = None, name: str = "", track=None, speed: float | None = None, tire_drop: float = 0.0, clone: str = "") -> Path:
     """Build the FMU. With ``scene_zones`` a second FMU is built for a demonstration video:
     same model, plus a VS Visualizer scene and the output variables it needs (see probe_demo_scene).
-    ``name`` keeps several such FMUs and run folders apart; ``track`` is the road line (default: straight)."""
+    ``name`` keeps several such FMUs and run folders apart; ``track`` is the road line (default: straight).
+    ``tire_drop`` > 0 builds a variant with a load-sensitive tire (see ``_load_sensitive``). ``clone`` builds an identical
+    copy with its own run folder (CarSim writes there), so that several processes can run at the same time."""
     dst_fmu, dst_run = (DST_FMU, DST_RUN)
     if scene_zones:
         dst_fmu, dst_run = (demo_fmu(name), demo_run(name))
     elif speed is not None:      # the run file fixes the initial speed (SV_VXS, km/h): one FMU per speed
         dst_fmu, dst_run = DATA / "Extensions" / "FMU_FMI" / f"probe_v{speed:03.0f}_FMI2.fmu", f"Run_probe_v{speed:03.0f}"
+    elif tire_drop > 0.0:
+        dst_fmu, dst_run = DATA / "Extensions" / "FMU_FMI" / f"probe_{tire_name(tire_drop)}_FMI2.fmu", f"Run_probe_{tire_name(tire_drop)}"
+    elif clone:
+        dst_fmu, dst_run = DATA / "Extensions" / "FMU_FMI" / f"probe_clone{clone}_FMI2.fmu", f"Run_probe_clone{clone}"
     par = (DATA / "Results" / SRC_RUN / "Run_all.par").read_text(encoding="latin-1").splitlines()
+    if tire_drop > 0.0:
+        par = _load_sensitive(par, tire_drop)
     if speed is not None:
         i_speed = next(i for i, ln in enumerate(par) if ln.startswith("SV_VXS "))
         par[i_speed] = f"SV_VXS {speed:g}"

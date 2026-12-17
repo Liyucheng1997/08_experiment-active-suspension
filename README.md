@@ -118,7 +118,7 @@ slip gives the road friction; the estimate then sets the curve speed.
 - `build_probe_fmu.py`   derives FMUs with wheel-torque inputs from the project FMU (one per initial speed)
 - `probe_compare.py`     sensing chain, calibration, estimator; comparison with torque-only excitation
 - `probe_curve.py`       driver, speed planner and periodic probing on straight-then-curve roads
-- `paper_experiments.py` the experiment groups (comfort, probing period, accuracy, baselines, curve suspension)
+- `paper_experiments.py` the experiment groups (comfort, probing period, accuracy, baselines, curve suspension, winter roads: `e6`, friction error in the curve: `e7`, estimator comparison: `e8`)
 - `paper_report.py`      tables and figures of those groups
 - `vsv_export.py`, `probe_curve_video.py`  3D animation export from VS Visualizer and the demonstration video
 
